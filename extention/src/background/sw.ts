@@ -1,5 +1,7 @@
 import {
   MESSAGE_VERSION,
+  type ExperimentConfig,
+  type ExperimentState,
   type IcePath,
   type PcSummary,
   type RuntimeMessage,
@@ -7,7 +9,12 @@ import {
   type StateResponse
 } from '../shared/types';
 import { computeCwpiBase, uxPenaltyForFreezes, verdictForCwpi } from '../shared/cwpi';
-import { getUxEnabled, setUxEnabled } from '../shared/storage';
+import {
+  getExperimentConfig,
+  getUxEnabled,
+  setExperimentConfig,
+  setUxEnabled
+} from '../shared/storage';
 
 type Sample = {
   ts: number;
@@ -25,71 +32,155 @@ type PcState = {
   lastIcePath: IcePath;
   lastLocalCandidateType?: string;
   lastRemoteCandidateType?: string;
-  lastBackendSentAt?: number;
 };
 
 type TabState = {
   pcs: Map<string, PcState>;
 };
 
-const SAMPLE_WINDOW = 10;
-const STALE_THRESHOLD_MS = 15_000;
-const BACKEND_SEND_ENABLED = false;
-const BACKEND_MOCK_RESPONSE = true;
-const BACKEND_ENDPOINT = 'https://example.com/cwpi';
-
-type BackendMetricType =
-  | 'rttMs'
-  | 'jitterMs'
-  | 'lossRate'
-  | 'bitrateBps'
-  | 'cwpiBase'
-  | 'cwpiExperience'
-  | 'freezeCount';
-
-type BackendMetricSample = {
-  timestamp: number;
-  type: BackendMetricType;
-  value: number;
-  tabId: number;
-  pcId: string;
+type StartRunResponse = {
+  run_db_id: number;
 };
 
-type BackendPayload = {
-  timestamp: number;
-  tabId: number;
-  pcId: string;
-  metrics: BackendMetricSample[];
-  meta: {
-    icePath: IcePath;
-    localCandidateType?: string;
-    remoteCandidateType?: string;
-  };
+type FinishRunResponse = {
+  ended_at: string;
+};
+
+type ExperimentRuntime = {
+  runActive: boolean;
+  finishingPending: boolean;
+  status: ExperimentState['status'];
+  runDbId?: number;
+  sampleCount: number;
+  lastError?: string;
+  activePcId?: string;
+  lastIngestAtMs?: number;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  latestSummary?: PcSummary;
+  tickerId?: number;
+  ingestPending: boolean;
+  config: ExperimentConfig;
+};
+
+const SAMPLE_WINDOW = 10;
+const STALE_THRESHOLD_MS = 15_000;
+const RUN_DURATION_SEC = 120;
+const RUN_TICK_MS = 1000;
+
+const DEFAULT_EXPERIMENT_CONFIG: ExperimentConfig = {
+  scenarioId: 'S0',
+  runId: 1,
+  platform: 'Google Meet',
+  browser: 'Chrome',
+  backendUrl: 'http://localhost:3001'
 };
 
 const tabState = new Map<number, TabState>();
 const armedTabs = new Set<number>();
 let uxEnabledCache = false;
 
+const experimentRuntime: ExperimentRuntime = {
+  runActive: false,
+  finishingPending: false,
+  status: 'idle',
+  sampleCount: 0,
+  ingestPending: false,
+  config: DEFAULT_EXPERIMENT_CONFIG
+};
+
 void getUxEnabled().then((enabled) => {
   uxEnabledCache = enabled;
 });
 
-async function ensureInjected(tabId: number): Promise<void> {
-  await chrome.scripting.executeScript({
-    target: { tabId, allFrames: true },
-    files: ['assets/injected.js'],
-    world: 'MAIN',
-    injectImmediately: true
-  });
+void getExperimentConfig().then((stored) => {
+  experimentRuntime.config = {
+    scenarioId: stored.scenarioId ?? DEFAULT_EXPERIMENT_CONFIG.scenarioId,
+    runId:
+      typeof stored.runId === 'number' && Number.isFinite(stored.runId) && stored.runId > 0
+        ? Math.round(stored.runId)
+        : DEFAULT_EXPERIMENT_CONFIG.runId,
+    platform: stored.platform ?? DEFAULT_EXPERIMENT_CONFIG.platform,
+    browser: stored.browser ?? DEFAULT_EXPERIMENT_CONFIG.browser,
+    backendUrl: normalizeBackendUrl(stored.backendUrl ?? DEFAULT_EXPERIMENT_CONFIG.backendUrl)
+  };
+});
+
+function isInjectableUrl(url?: string): boolean {
+  if (!url) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
-async function ensureInjectedFrame(tabId: number, frameId: number): Promise<void> {
-  await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [frameId] },
-    files: ['assets/injected.js'],
-    world: 'MAIN'
-  });
+async function ensureInjected(tabId: number, tabUrl?: string): Promise<boolean> {
+  let url = tabUrl;
+  if (!url) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    url = tab?.url;
+  }
+  if (!isInjectableUrl(url)) {
+    return false;
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['assets/injected.js'],
+      world: 'MAIN',
+      injectImmediately: true
+    });
+    return true;
+  } catch (error) {
+    const text = String(error);
+    if (text.includes('Cannot access a chrome:// URL')) {
+      return false;
+    }
+    if (text.includes('Cannot access contents of url')) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function ensureInjectedFrame(tabId: number, frameId: number): Promise<boolean> {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      files: ['assets/injected.js'],
+      world: 'MAIN'
+    });
+    return true;
+  } catch (error) {
+    const text = String(error);
+    if (text.includes('Cannot access a chrome:// URL')) {
+      return false;
+    }
+    if (text.includes('Cannot access contents of url')) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function normalizeBackendUrl(value: string): string {
+  const result = value.trim();
+  if (!result.endsWith('/')) {
+    return result;
+  }
+
+  let end = result.length;
+  for (; end > 0; end -= 1) {
+    if (result.charCodeAt(end - 1) !== 47) {
+      break;
+    }
+  }
+
+  return result.slice(0, end);
 }
 
 function getOrCreateTab(tabId: number): TabState {
@@ -168,61 +259,6 @@ function buildPcSummary(pcId: string, pc: PcState): PcSummary {
   };
 }
 
-function buildBackendPayload(tabId: number, summary: PcSummary): BackendPayload {
-  const timestamp = summary.lastUpdated || Date.now();
-  const metrics: BackendMetricSample[] = [];
-
-  const pushMetric = (type: BackendMetricType, value: number | undefined) => {
-    if (typeof value !== 'number' || Number.isNaN(value)) {
-      return;
-    }
-    metrics.push({
-      timestamp,
-      type,
-      value,
-      tabId,
-      pcId: summary.pcId
-    });
-  };
-
-  pushMetric('rttMs', summary.rttMs);
-  pushMetric('jitterMs', summary.jitterMs);
-  pushMetric('lossRate', summary.lossRate);
-  pushMetric('bitrateBps', summary.bitrateBps);
-  pushMetric('cwpiBase', summary.cwpiBase);
-  if (uxEnabledCache) {
-    pushMetric('cwpiExperience', summary.cwpiExperience);
-  }
-  pushMetric('freezeCount', summary.freezeCount);
-
-  return {
-    timestamp,
-    tabId,
-    pcId: summary.pcId,
-    metrics,
-    meta: {
-      icePath: summary.icePath,
-      localCandidateType: summary.localCandidateType,
-      remoteCandidateType: summary.remoteCandidateType
-    }
-  };
-}
-
-function sendToBackend(payload: BackendPayload): void {
-  if (!BACKEND_SEND_ENABLED) {
-    if (BACKEND_MOCK_RESPONSE) {
-    }
-    return;
-  }
-  void fetch(BACKEND_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    keepalive: true
-  }).then(() => {
-  });
-}
-
 function pickWorstPcId(pcs: PcSummary[], useExperience: boolean): string | undefined {
   let worst: PcSummary | undefined;
   let worstValue = Infinity;
@@ -273,6 +309,281 @@ function buildState(tabId: number): StateResponse {
   };
 }
 
+function getExperimentState(): ExperimentState {
+  const now = Date.now();
+  const startedAtMs = experimentRuntime.startedAtMs;
+  const endedAtMs = experimentRuntime.endedAtMs;
+  const referenceNow = typeof endedAtMs === 'number' ? endedAtMs : now;
+  const elapsedSec =
+    typeof startedAtMs === 'number'
+      ? Math.min(RUN_DURATION_SEC, Math.max(0, Math.floor((referenceNow - startedAtMs) / 1000)))
+      : 0;
+  const remainingSec = Math.max(0, RUN_DURATION_SEC - elapsedSec);
+
+  if (
+    experimentRuntime.runActive &&
+    remainingSec === 0 &&
+    !experimentRuntime.finishingPending
+  ) {
+    experimentRuntime.finishingPending = true;
+    void stopExperiment().finally(() => {
+      experimentRuntime.finishingPending = false;
+    });
+  }
+
+  return {
+    status: experimentRuntime.status,
+    runDbId: experimentRuntime.runDbId,
+    sampleCount: experimentRuntime.sampleCount,
+    durationSec: RUN_DURATION_SEC,
+    elapsedSec,
+    remainingSec,
+    startedAtMs,
+    endedAtMs,
+    lastError: experimentRuntime.lastError,
+    config: experimentRuntime.config
+  };
+}
+
+function setExperimentError(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  experimentRuntime.lastError = text;
+  experimentRuntime.status = 'error';
+  return text;
+}
+
+function clearExperimentError(): void {
+  experimentRuntime.lastError = undefined;
+  if (experimentRuntime.runActive) {
+    experimentRuntime.status = 'running';
+  }
+}
+
+async function postJson<TResponse>(url: string, payload: unknown): Promise<TResponse> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `HTTP ${response.status}`);
+  }
+
+  return (await response.json()) as TResponse;
+}
+
+function formatIcePath(path: IcePath): string {
+  if (path === 'p2p') {
+    return 'P2P';
+  }
+  if (path === 'turn') {
+    return 'TURN';
+  }
+  return 'UNKNOWN';
+}
+
+function buildCandidateType(local?: string, remote?: string): string | undefined {
+  if (!local && !remote) {
+    return undefined;
+  }
+  const left = (remote ?? 'unknown').toUpperCase();
+  const right = (local ?? 'unknown').toUpperCase();
+  return `${left}/${right}`;
+}
+
+function stopRunTicker(): void {
+  if (typeof experimentRuntime.tickerId === 'number') {
+    clearInterval(experimentRuntime.tickerId);
+    experimentRuntime.tickerId = undefined;
+  }
+}
+
+function startRunTicker(): void {
+  stopRunTicker();
+  experimentRuntime.tickerId = setInterval(() => {
+    if (!experimentRuntime.runActive) {
+      return;
+    }
+
+    if (
+      typeof experimentRuntime.startedAtMs === 'number' &&
+      Date.now() - experimentRuntime.startedAtMs >= RUN_DURATION_SEC * 1000
+    ) {
+      if (!experimentRuntime.finishingPending) {
+        experimentRuntime.finishingPending = true;
+        void stopExperiment().finally(() => {
+          experimentRuntime.finishingPending = false;
+        });
+      }
+      return;
+    }
+
+    if (experimentRuntime.latestSummary) {
+      void ingestExperimentSample(experimentRuntime.latestSummary, Date.now());
+    }
+  }, RUN_TICK_MS) as unknown as number;
+}
+
+async function startExperiment(tabId: number) {
+  if (experimentRuntime.runActive) {
+    return {
+      ok: false,
+      error: 'Run is already active',
+      state: getExperimentState()
+    };
+  }
+
+  armedTabs.add(tabId);
+  try {
+    await ensureInjected(tabId);
+  } catch {
+  }
+
+  try {
+    const backendUrl = normalizeBackendUrl(experimentRuntime.config.backendUrl);
+    experimentRuntime.config.backendUrl = backendUrl;
+
+    const startResponse = await postJson<StartRunResponse>(`${backendUrl}/runs/start`, {
+      scenario_id: experimentRuntime.config.scenarioId,
+      run_id: experimentRuntime.config.runId,
+      platform: experimentRuntime.config.platform,
+      browser: experimentRuntime.config.browser
+    });
+
+    if (typeof startResponse.run_db_id !== 'number') {
+      throw new Error('Invalid run_db_id from backend');
+    }
+
+    experimentRuntime.runActive = true;
+    experimentRuntime.status = 'running';
+    experimentRuntime.runDbId = startResponse.run_db_id;
+    experimentRuntime.sampleCount = 0;
+    experimentRuntime.finishingPending = false;
+    experimentRuntime.activePcId = undefined;
+    experimentRuntime.lastIngestAtMs = undefined;
+    experimentRuntime.startedAtMs = Date.now();
+    experimentRuntime.endedAtMs = undefined;
+    experimentRuntime.latestSummary = undefined;
+    experimentRuntime.ingestPending = false;
+    clearExperimentError();
+    startRunTicker();
+
+    await setExperimentConfig(experimentRuntime.config);
+
+    return {
+      ok: true,
+      state: getExperimentState()
+    };
+  } catch (error) {
+    const text = setExperimentError(error);
+    experimentRuntime.runActive = false;
+    experimentRuntime.runDbId = undefined;
+    return {
+      ok: false,
+      error: text,
+      state: getExperimentState()
+    };
+  }
+}
+
+async function stopExperiment() {
+  const runDbId = experimentRuntime.runDbId;
+  experimentRuntime.runActive = false;
+  stopRunTicker();
+
+  if (typeof runDbId !== 'number') {
+    experimentRuntime.status = 'stopped';
+    experimentRuntime.finishingPending = false;
+    experimentRuntime.activePcId = undefined;
+    experimentRuntime.ingestPending = false;
+    experimentRuntime.latestSummary = undefined;
+    if (typeof experimentRuntime.startedAtMs === 'number') {
+      experimentRuntime.endedAtMs = Date.now();
+    }
+    return {
+      ok: true,
+      run_db_id: undefined,
+      ended_at: undefined,
+      state: getExperimentState()
+    };
+  }
+
+  try {
+    const backendUrl = normalizeBackendUrl(experimentRuntime.config.backendUrl);
+    const finishResponse = await postJson<FinishRunResponse>(`${backendUrl}/runs/finish`, {
+      run_db_id: runDbId
+    });
+
+    experimentRuntime.status = 'stopped';
+    experimentRuntime.finishingPending = false;
+    experimentRuntime.activePcId = undefined;
+    experimentRuntime.ingestPending = false;
+    experimentRuntime.lastIngestAtMs = undefined;
+    experimentRuntime.latestSummary = undefined;
+    experimentRuntime.endedAtMs = Date.now();
+    clearExperimentError();
+
+    return {
+      ok: true,
+      run_db_id: runDbId,
+      ended_at: finishResponse.ended_at,
+      state: getExperimentState()
+    };
+  } catch (error) {
+    const text = setExperimentError(error);
+    return {
+      ok: false,
+      error: text,
+      run_db_id: runDbId,
+      state: getExperimentState()
+    };
+  }
+}
+
+async function ingestExperimentSample(summary: PcSummary, timestampMs: number): Promise<void> {
+  if (!experimentRuntime.runActive || typeof experimentRuntime.runDbId !== 'number') {
+    return;
+  }
+  if (experimentRuntime.ingestPending) {
+    return;
+  }
+
+  const timestamp_s = experimentRuntime.sampleCount + 1;
+  const payload = {
+    run_db_id: experimentRuntime.runDbId,
+    scenario_id: experimentRuntime.config.scenarioId,
+    run_id: experimentRuntime.config.runId,
+    timestamp_ms: timestampMs,
+    timestamp_s,
+    peer_connection_id: summary.pcId,
+    rtt_ms: summary.rttMs,
+    jitter_ms: summary.jitterMs,
+    packet_loss_rate: summary.lossRate,
+    bitrate_mbps:
+      typeof summary.bitrateBps === 'number' ? Number((summary.bitrateBps / 1_000_000).toFixed(6)) : undefined,
+    cwpi_base: summary.cwpiBase,
+    verdict: summary.verdict,
+    ice_path: formatIcePath(summary.icePath),
+    candidate_type: buildCandidateType(summary.localCandidateType, summary.remoteCandidateType)
+  };
+
+  experimentRuntime.ingestPending = true;
+  try {
+    const backendUrl = normalizeBackendUrl(experimentRuntime.config.backendUrl);
+    await postJson<{ ok: boolean }>(`${backendUrl}/metrics/ingest`, payload);
+
+    experimentRuntime.lastIngestAtMs = timestampMs;
+    experimentRuntime.sampleCount += 1;
+    clearExperimentError();
+  } catch (error) {
+    setExperimentError(error);
+  } finally {
+    experimentRuntime.ingestPending = false;
+  }
+}
+
 function handleSnapshot(tabId: number, message: SnapshotMessage): void {
   const state = getOrCreateTab(tabId);
   const pc = getOrCreatePc(state, message.pcId);
@@ -294,12 +605,14 @@ function handleSnapshot(tabId: number, message: SnapshotMessage): void {
     pc.lastRemoteCandidateType = message.remoteCandidateType;
   }
 
-  const now = message.ts;
-  if (!pc.lastBackendSentAt || now - pc.lastBackendSentAt >= 900) {
-    pc.lastBackendSentAt = now;
-    const summary = buildPcSummary(message.pcId, pc);
-    const payload = buildBackendPayload(tabId, summary);
-    sendToBackend(payload);
+  const summary = buildPcSummary(message.pcId, pc);
+  if (experimentRuntime.runActive) {
+    if (!experimentRuntime.activePcId) {
+      experimentRuntime.activePcId = message.pcId;
+    }
+    if (message.pcId === experimentRuntime.activePcId) {
+      experimentRuntime.latestSummary = summary;
+    }
   }
 }
 
@@ -329,10 +642,38 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
     return;
   }
 
+  if (message.type === 'CWPI_EXPERIMENT_GET_STATE') {
+    sendResponse(getExperimentState());
+    return;
+  }
+
+  if (message.type === 'CWPI_EXPERIMENT_UPDATE_CONFIG') {
+    experimentRuntime.config = {
+      scenarioId: message.config.scenarioId,
+      runId: Math.max(1, Math.round(message.config.runId)),
+      platform: message.config.platform,
+      browser: message.config.browser,
+      backendUrl: normalizeBackendUrl(message.config.backendUrl)
+    };
+    void setExperimentConfig(experimentRuntime.config);
+    sendResponse({ ok: true, state: getExperimentState() });
+    return;
+  }
+
+  if (message.type === 'CWPI_EXPERIMENT_START') {
+    void startExperiment(message.tabId).then((result) => sendResponse(result));
+    return true;
+  }
+
+  if (message.type === 'CWPI_EXPERIMENT_STOP') {
+    void stopExperiment().then((result) => sendResponse(result));
+    return true;
+  }
+
   if (message.type === 'CWPI_ENSURE_INJECTED') {
     armedTabs.add(message.tabId);
     void ensureInjected(message.tabId)
-      .then(() => sendResponse({ ok: true }))
+      .then((injected) => sendResponse({ ok: true, injected }))
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
   }
@@ -344,7 +685,7 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       return;
     }
     void ensureInjectedFrame(tabId, frameId)
-      .then(() => sendResponse({ ok: true }))
+      .then((injected) => sendResponse({ ok: true, injected }))
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
   }
@@ -353,7 +694,8 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
 chrome.action.onClicked.addListener((tab) => {
   if (typeof tab.id === 'number') {
     armedTabs.add(tab.id);
-    void ensureInjected(tab.id);
+    void ensureInjected(tab.id, tab.url).catch(() => {
+    });
   }
 });
 
@@ -372,5 +714,6 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!tab.url) {
     return;
   }
-  void ensureInjected(tabId);
+  void ensureInjected(tabId, tab.url).catch(() => {
+  });
 });

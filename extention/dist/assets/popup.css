@@ -45,6 +45,28 @@ body {
   }
 }
 
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mode-btn {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px;
+  background: rgba(255, 255, 255, 0.65);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  background: #fff;
+  color: var(--ink);
+  font-weight: 600;
+}
+
 .header {
   display: flex;
   align-items: flex-start;
@@ -312,4 +334,73 @@ body {
 .empty-sub {
   font-size: 12px;
   color: var(--muted);
+}
+
+.exp-section {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.68);
+}
+
+.exp-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.exp-section input,
+.exp-section select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  font: inherit;
+  color: var(--ink);
+  background: #ffffff;
+}
+
+.exp-actions {
+  display: grid;
+  gap: 8px;
+}
+
+.exp-btn {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px;
+  font: inherit;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+
+.exp-btn:disabled {
+  background: #8ca2c6;
+  cursor: not-allowed;
+}
+
+.exp-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  font-size: 12px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.75);
+}
+
+.exp-grid > div:nth-child(odd) {
+  color: var(--muted);
+}
+
+.exp-error {
+  font-size: 12px;
+  color: #b42318;
+  border: 1px solid #f2c9c5;
+  border-radius: 10px;
+  padding: 8px;
+  background: #fef3f2;
 }

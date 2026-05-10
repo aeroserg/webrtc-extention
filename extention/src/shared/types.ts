@@ -45,6 +45,51 @@ export interface SetUxMessage {
   enabled: boolean;
 }
 
+export type ExperimentStatus = 'idle' | 'running' | 'stopped' | 'error';
+
+export interface ExperimentConfig {
+  scenarioId: string;
+  runId: number;
+  platform: string;
+  browser: string;
+  backendUrl: string;
+}
+
+export interface ExperimentState {
+  status: ExperimentStatus;
+  runDbId?: number;
+  sampleCount: number;
+  durationSec: number;
+  elapsedSec: number;
+  remainingSec: number;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  lastError?: string;
+  config: ExperimentConfig;
+}
+
+export interface ExperimentGetStateMessage {
+  type: 'CWPI_EXPERIMENT_GET_STATE';
+  version: typeof MESSAGE_VERSION;
+}
+
+export interface ExperimentUpdateConfigMessage {
+  type: 'CWPI_EXPERIMENT_UPDATE_CONFIG';
+  version: typeof MESSAGE_VERSION;
+  config: ExperimentConfig;
+}
+
+export interface ExperimentStartMessage {
+  type: 'CWPI_EXPERIMENT_START';
+  version: typeof MESSAGE_VERSION;
+  tabId: number;
+}
+
+export interface ExperimentStopMessage {
+  type: 'CWPI_EXPERIMENT_STOP';
+  version: typeof MESSAGE_VERSION;
+}
+
 export interface PcSummary {
   pcId: string;
   rttMs?: number;
@@ -75,4 +120,8 @@ export type RuntimeMessage =
   | EnsureInjectedMessage
   | EnsureInjectedFrameMessage
   | GetStateMessage
-  | SetUxMessage;
+  | SetUxMessage
+  | ExperimentGetStateMessage
+  | ExperimentUpdateConfigMessage
+  | ExperimentStartMessage
+  | ExperimentStopMessage;

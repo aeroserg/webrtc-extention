@@ -102,6 +102,7 @@
     meta.lastSampleAt = now;
     let rttMs;
     let jitterMs;
+    let lossRate;
     let icePath = "unknown";
     let localCandidateType;
     let remoteCandidateType;
@@ -164,6 +165,26 @@
         });
         return;
       }
+      if (stat.type === "remote-inbound-rtp") {
+        const remoteInbound = stat;
+        const kind = remoteInbound.kind ?? remoteInbound.mediaType;
+        if (kind !== "audio" && kind !== "video") {
+          return;
+        }
+        if (typeof remoteInbound.jitter === "number") {
+          const jitterCandidate = remoteInbound.jitter * 1e3;
+          jitterMs = jitterMs === void 0 ? jitterCandidate : Math.max(jitterMs, jitterCandidate);
+        }
+        if (typeof remoteInbound.roundTripTime === "number") {
+          const rttCandidate = remoteInbound.roundTripTime * 1e3;
+          rttMs = rttMs === void 0 ? rttCandidate : Math.min(rttMs, rttCandidate);
+        }
+        if (typeof remoteInbound.fractionLost === "number") {
+          const remoteLoss = clamp(remoteInbound.fractionLost, 0, 1);
+          lossRate = lossRate === void 0 ? remoteLoss : Math.max(lossRate, remoteLoss);
+        }
+        return;
+      }
       if (stat.type === "outbound-rtp") {
         const outbound = stat;
         const kind = outbound.kind ?? outbound.mediaType;
@@ -182,7 +203,7 @@
         });
       }
     });
-    const selectedPair = candidatePairs.find((pair) => pair.selected) || candidatePairs.find((pair) => pair.nominated) || candidatePairs.find((pair) => pair.state === "succeeded");
+    const selectedPair = candidatePairs.find((pair) => Boolean(pair.selected)) || candidatePairs.find((pair) => pair.nominated) || candidatePairs.find((pair) => pair.state === "succeeded");
     if (selectedPair && typeof selectedPair.currentRoundTripTime === "number") {
       rttMs = selectedPair.currentRoundTripTime * 1e3;
     }
@@ -198,7 +219,6 @@
         icePath = "p2p";
       }
     }
-    let lossRate;
     if (deltaSec && totalLostDelta + totalRecvDelta > 0) {
       lossRate = totalLostDelta / (totalLostDelta + totalRecvDelta);
       lossRate = clamp(lossRate, 0, 1);

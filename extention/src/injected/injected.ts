@@ -13,6 +13,8 @@ export type WindowSnapshotMessage = {
   lossRate?: number;
   bitrateBps?: number;
   icePath: IcePath;
+  localCandidateType?: string;
+  remoteCandidateType?: string;
   freeze: boolean;
 };
 
@@ -39,6 +41,11 @@ export type WindowSnapshotMessage = {
     lastSampleAt?: number;
     lastVideoFrames?: number;
     pending: boolean;
+  };
+
+  type IceCandidateStatLike = {
+    id: string;
+    candidateType?: string;
   };
 
   const pcs = new Map<string, RTCPeerConnection>();
@@ -156,6 +163,7 @@ export type WindowSnapshotMessage = {
 
     let rttMs: number | undefined;
     let jitterMs: number | undefined;
+    let lossRate: number | undefined;
     let icePath: IcePath = 'unknown';
     let localCandidateType: string | undefined;
     let remoteCandidateType: string | undefined;
@@ -169,8 +177,8 @@ export type WindowSnapshotMessage = {
     let hasVideoFrames = false;
 
     const candidatePairs: RTCIceCandidatePairStats[] = [];
-    const localCandidates = new Map<string, RTCIceCandidatePairStats>();
-    const remoteCandidates = new Map<string, RTCIceCandidatePairStats>();
+    const localCandidates = new Map<string, IceCandidateStatLike>();
+    const remoteCandidates = new Map<string, IceCandidateStatLike>();
 
     report.forEach((stat) => {
       if (stat.type === 'candidate-pair') {
@@ -179,12 +187,12 @@ export type WindowSnapshotMessage = {
       }
 
       if (stat.type === 'local-candidate') {
-        localCandidates.set(stat.id, stat as RTCIceCandidatePairStats);
+        localCandidates.set(stat.id, stat as unknown as IceCandidateStatLike);
         return;
       }
 
       if (stat.type === 'remote-candidate') {
-        remoteCandidates.set(stat.id, stat as RTCIceCandidatePairStats);
+        remoteCandidates.set(stat.id, stat as unknown as IceCandidateStatLike);
         return;
       }
 
@@ -231,6 +239,37 @@ export type WindowSnapshotMessage = {
         return;
       }
 
+      if (stat.type === 'remote-inbound-rtp') {
+        const remoteInbound = stat as {
+          kind?: string;
+          mediaType?: string;
+          jitter?: number;
+          fractionLost?: number;
+          roundTripTime?: number;
+        };
+        const kind = remoteInbound.kind ?? remoteInbound.mediaType;
+        if (kind !== 'audio' && kind !== 'video') {
+          return;
+        }
+
+        if (typeof remoteInbound.jitter === 'number') {
+          const jitterCandidate = remoteInbound.jitter * 1000;
+          jitterMs = jitterMs === undefined ? jitterCandidate : Math.max(jitterMs, jitterCandidate);
+        }
+
+        if (typeof remoteInbound.roundTripTime === 'number') {
+          const rttCandidate = remoteInbound.roundTripTime * 1000;
+          rttMs = rttMs === undefined ? rttCandidate : Math.min(rttMs, rttCandidate);
+        }
+
+        if (typeof remoteInbound.fractionLost === 'number') {
+          const remoteLoss = clamp(remoteInbound.fractionLost, 0, 1);
+          lossRate = lossRate === undefined ? remoteLoss : Math.max(lossRate, remoteLoss);
+        }
+
+        return;
+      }
+
       if (stat.type === 'outbound-rtp') {
         const outbound = stat as RTCOutboundRtpStreamStats;
         const kind = outbound.kind ?? (outbound as unknown as { mediaType?: string }).mediaType;
@@ -253,7 +292,7 @@ export type WindowSnapshotMessage = {
     });
 
     const selectedPair =
-      candidatePairs.find((pair) => pair.selected) ||
+      candidatePairs.find((pair) => Boolean((pair as RTCIceCandidatePairStats & { selected?: boolean }).selected)) ||
       candidatePairs.find((pair) => pair.nominated) ||
       candidatePairs.find((pair) => pair.state === 'succeeded');
 
@@ -274,7 +313,6 @@ export type WindowSnapshotMessage = {
       }
     }
 
-    let lossRate: number | undefined;
     if (deltaSec && totalLostDelta + totalRecvDelta > 0) {
       lossRate = totalLostDelta / (totalLostDelta + totalRecvDelta);
       lossRate = clamp(lossRate, 0, 1);

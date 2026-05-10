@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CWPI_CONFIG, normalizeMetrics } from '../shared/cwpi';
 import {
   MESSAGE_VERSION,
+  type ExperimentConfig,
+  type ExperimentState,
   type GetStateMessage,
   type PcSummary,
   type SetUxMessage,
@@ -12,9 +14,43 @@ const POLL_INTERVAL_MS = 1000;
 const HAS_CHROME_RUNTIME =
   typeof chrome !== 'undefined' && Boolean(chrome.runtime?.sendMessage) && Boolean(chrome.tabs?.query);
 const MOCK_PC_ID = 'pc-mock-1';
+const SCENARIOS = ['S0', 'S1', 'S2', 'S3', 'S4', 'S5'] as const;
+
+type PopupMode = 'monitor' | 'experiment';
+
+type FormState = {
+  scenarioId: string;
+  runId: number;
+  platform: string;
+  browser: string;
+  backendUrl: string;
+};
+
+const DEFAULT_FORM: FormState = {
+  scenarioId: 'S0',
+  runId: 1,
+  platform: 'Google Meet',
+  browser: 'Chrome',
+  backendUrl: 'http://localhost:3001'
+};
+
+type StartStopResult = {
+  ok: boolean;
+  error?: string;
+  state?: ExperimentState;
+};
 
 function formatCwpi(value?: number): string {
   return value === undefined ? '—' : value.toFixed(2);
+}
+
+function formatSeconds(totalSeconds?: number): string {
+  if (typeof totalSeconds !== 'number') {
+    return '—';
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 function formatMs(value?: number): string {
@@ -106,9 +142,16 @@ function buildMockState(uxEnabled: boolean, tick: number): StateResponse {
 
 export default function App(): JSX.Element {
   const [tabId, setTabId] = useState<number | null>(null);
+  const [mode, setMode] = useState<PopupMode>('monitor');
   const [state, setState] = useState<StateResponse | null>(null);
   const [selectedPcId, setSelectedPcId] = useState<string | undefined>(undefined);
   const [uxEnabled, setUxEnabled] = useState(false);
+
+  const [experimentState, setExperimentState] = useState<ExperimentState | null>(null);
+  const [form, setForm] = useState<FormState>(DEFAULT_FORM);
+  const [isBusy, setIsBusy] = useState(false);
+  const [formInitialized, setFormInitialized] = useState(false);
+
   const mockTickRef = useRef(0);
 
   useEffect(() => {
@@ -141,11 +184,33 @@ export default function App(): JSX.Element {
         version: MESSAGE_VERSION,
         tabId
       };
+
       try {
-        const response = (await chrome.runtime.sendMessage(message)) as StateResponse;
-        if (mounted) {
-          setState(response);
-          setUxEnabled(response.uxEnabled);
+        const [metricsResponse, expResponse] = await Promise.all([
+          chrome.runtime.sendMessage(message) as Promise<StateResponse>,
+          chrome.runtime.sendMessage({
+            type: 'CWPI_EXPERIMENT_GET_STATE',
+            version: MESSAGE_VERSION
+          }) as Promise<ExperimentState>
+        ]);
+
+        if (!mounted) {
+          return;
+        }
+
+        setState(metricsResponse);
+        setUxEnabled(metricsResponse.uxEnabled);
+        setExperimentState(expResponse);
+
+        if (!formInitialized) {
+          setForm({
+            scenarioId: expResponse.config.scenarioId,
+            runId: expResponse.config.runId,
+            platform: expResponse.config.platform,
+            browser: expResponse.config.browser,
+            backendUrl: expResponse.config.backendUrl
+          });
+          setFormInitialized(true);
         }
       } catch {
         if (mounted) {
@@ -161,7 +226,7 @@ export default function App(): JSX.Element {
       mounted = false;
       window.clearInterval(interval);
     };
-  }, [tabId]);
+  }, [tabId, formInitialized]);
 
   useEffect(() => {
     if (HAS_CHROME_RUNTIME) {
@@ -256,131 +321,326 @@ export default function App(): JSX.Element {
     await chrome.runtime.sendMessage(message);
   };
 
+  const applyConfig = async (next: FormState): Promise<void> => {
+    if (!HAS_CHROME_RUNTIME) {
+      return;
+    }
+
+    const payload: ExperimentConfig = {
+      scenarioId: next.scenarioId,
+      runId: Math.min(3, Math.max(1, Math.round(next.runId))),
+      platform: next.platform.trim() || 'Google Meet',
+      browser: next.browser.trim() || 'Chrome',
+      backendUrl: next.backendUrl.trim() || 'http://localhost:3001'
+    };
+
+    const response = (await chrome.runtime.sendMessage({
+      type: 'CWPI_EXPERIMENT_UPDATE_CONFIG',
+      version: MESSAGE_VERSION,
+      config: payload
+    })) as { ok: boolean; state?: ExperimentState };
+
+    if (response.state) {
+      setExperimentState(response.state);
+    }
+
+    setForm({
+      scenarioId: payload.scenarioId,
+      runId: payload.runId,
+      platform: payload.platform,
+      browser: payload.browser,
+      backendUrl: payload.backendUrl
+    });
+  };
+
+  const handleStart = async () => {
+    if (!HAS_CHROME_RUNTIME || tabId === null) {
+      return;
+    }
+    setIsBusy(true);
+    try {
+      await applyConfig(form);
+      const result = (await chrome.runtime.sendMessage({
+        type: 'CWPI_EXPERIMENT_START',
+        version: MESSAGE_VERSION,
+        tabId
+      })) as StartStopResult;
+      if (result.state) {
+        setExperimentState(result.state);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (!HAS_CHROME_RUNTIME) {
+      return;
+    }
+    setIsBusy(true);
+    try {
+      const result = (await chrome.runtime.sendMessage({
+        type: 'CWPI_EXPERIMENT_STOP',
+        version: MESSAGE_VERSION
+      })) as StartStopResult;
+      if (result.state) {
+        setExperimentState(result.state);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    const runDbId = experimentState?.runDbId;
+    if (!runDbId) {
+      return;
+    }
+
+    const backendUrl = form.backendUrl.trim() || 'http://localhost:3001';
+    const url = `${backendUrl.replace(/\/+$/, '')}/runs/${runDbId}/export`;
+
+    if (HAS_CHROME_RUNTIME && chrome.tabs?.create) {
+      await chrome.tabs.create({ url });
+      return;
+    }
+
+    window.open(url, '_blank');
+  };
+
   const labelPcId = (pcId: string) => {
     const suffix = pcId.slice(-6);
     return `PC ${suffix}`;
   };
 
+  const status = experimentState?.status ?? 'idle';
+  const stopButtonLabel = status === 'running' ? 'Stop run' : status === 'stopped' ? 'Stopped' : 'Stop run';
+
   return (
     <div className="app">
-      <header className="header">
-        <div>
-          <div className="title">CWPI Monitor</div>
-          <div className="subtitle">WebRTC live quality</div>
-        </div>
-        <label className="toggle">
-          <input type="checkbox" checked={uxEnabled} onChange={handleUxToggle} />
-          <span className="slider" />
-          <span className="toggle-label">Учитывать пользовательский опыт</span>
-        </label>
-      </header>
+      <div className="mode-switch">
+        <button
+          className={mode === 'monitor' ? 'mode-btn active' : 'mode-btn'}
+          onClick={() => setMode('monitor')}
+        >
+          Monitor
+        </button>
+        <button
+          className={mode === 'experiment' ? 'mode-btn active' : 'mode-btn'}
+          onClick={() => setMode('experiment')}
+        >
+          Experiment
+        </button>
+      </div>
 
-      {pcs.length === 0 ? (
-        <div className="empty">
-          <div className="empty-title">Нет активных RTCPeerConnection</div>
-          <div className="empty-sub">Запусти WebRTC звонок и открой popup снова.</div>
-        </div>
-      ) : (
-        <main className="main">
-          <section className="score-card">
-            <div className="score">
-              <div className="score-value">{formatCwpi(selectedPc?.cwpiBase)}</div>
-              <div className={verdictClass(selectedPc?.verdict)}>
-                {selectedPc?.verdict ?? '—'}
-              </div>
+      {mode === 'monitor' ? (
+        <>
+          <header className="header">
+            <div>
+              <div className="title">CWPI Monitor</div>
+              <div className="subtitle">WebRTC live quality</div>
             </div>
-            {uxEnabled && (
-              <div className="experience">
-                <div className="experience-label">CWPI experience</div>
-                <div className="experience-value">
-                  {formatCwpi(selectedPc?.cwpiExperience)}
-                </div>
-                <div className="experience-note">Фризов за окно: {selectedPc?.freezeCount ?? 0}</div>
-              </div>
-            )}
-          </section>
+            <label className="toggle">
+              <input type="checkbox" checked={uxEnabled} onChange={handleUxToggle} />
+              <span className="slider" />
+              <span className="toggle-label">Учитывать пользовательский опыт</span>
+            </label>
+          </header>
 
-          <section className="row">
-            <label className="pc-label">PeerConnection</label>
+          {pcs.length === 0 ? (
+            <div className="empty">
+              <div className="empty-title">Нет активных RTCPeerConnection</div>
+              <div className="empty-sub">Запусти WebRTC звонок и открой popup снова.</div>
+            </div>
+          ) : (
+            <main className="main">
+              <section className="score-card">
+                <div className="score">
+                  <div className="score-value">{formatCwpi(selectedPc?.cwpiBase)}</div>
+                  <div className={verdictClass(selectedPc?.verdict)}>
+                    {selectedPc?.verdict ?? '—'}
+                  </div>
+                </div>
+                {uxEnabled && (
+                  <div className="experience">
+                    <div className="experience-label">CWPI experience</div>
+                    <div className="experience-value">{formatCwpi(selectedPc?.cwpiExperience)}</div>
+                    <div className="experience-note">Фризов за окно: {selectedPc?.freezeCount ?? 0}</div>
+                  </div>
+                )}
+              </section>
+
+              <section className="row">
+                <label className="pc-label">PeerConnection</label>
+                <select
+                  className="pc-select"
+                  value={selectedPc?.pcId}
+                  onChange={(event) => setSelectedPcId(event.target.value)}
+                >
+                  {pcs.map((pc) => (
+                    <option key={pc.pcId} value={pc.pcId}>
+                      {labelPcId(pc.pcId)}
+                    </option>
+                  ))}
+                </select>
+              </section>
+
+              <section className="metrics">
+                <div className="metric">
+                  <div className="metric-label">RTT</div>
+                  <div className="metric-value">{formatMs(selectedPc?.rttMs)}</div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Jitter</div>
+                  <div className="metric-value">{formatMs(selectedPc?.jitterMs)}</div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Loss</div>
+                  <div className="metric-value">{formatLoss(selectedPc?.lossRate)}</div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Bitrate</div>
+                  <div className="metric-value">{formatBitrate(selectedPc?.bitrateBps)}</div>
+                </div>
+              </section>
+
+              <section className="ice">
+                <div className="ice-row">
+                  <span>ICE path</span>
+                  <span className="ice-value">{selectedPc?.icePath?.toUpperCase() ?? '—'}</span>
+                </div>
+                <div className="ice-row">
+                  <span>Candidate types</span>
+                  <span className="ice-value">
+                    {formatCandidateType(selectedPc?.localCandidateType)} /{' '}
+                    {formatCandidateType(selectedPc?.remoteCandidateType)}
+                  </span>
+                </div>
+              </section>
+
+              <section className="components">
+                <div className="components-title">CWPI components</div>
+                <div className="components-grid">
+                  {cwpiComponents.map((component) => {
+                    const contribution =
+                      component.norm === undefined ? undefined : component.norm * component.weight;
+                    return (
+                      <div className="component" key={component.label}>
+                        <div className="component-label">{component.label}</div>
+                        <div className="component-row">
+                          <span>Raw</span>
+                          <span>{component.raw}</span>
+                        </div>
+                        <div className="component-row">
+                          <span>Norm</span>
+                          <span>{formatNorm(component.norm)}</span>
+                        </div>
+                        <div className="component-row">
+                          <span>Weight</span>
+                          <span>{component.weight.toFixed(2)}</span>
+                        </div>
+                        <div className="component-row">
+                          <span>Contribution</span>
+                          <span>{formatContribution(contribution)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </main>
+          )}
+        </>
+      ) : (
+        <>
+          <header className="header">
+            <div>
+              <div className="title">CWPI Experiment</div>
+              <div className="subtitle">Runs S0-S5 and JSON export</div>
+            </div>
+          </header>
+
+          <div className="exp-section">
+            <label className="exp-label" htmlFor="scenario">
+              scenario_id
+            </label>
             <select
-              className="pc-select"
-              value={selectedPc?.pcId}
-              onChange={(event) => setSelectedPcId(event.target.value)}
+              id="scenario"
+              value={form.scenarioId}
+              onChange={(event) => setForm((prev) => ({ ...prev, scenarioId: event.target.value }))}
             >
-              {pcs.map((pc) => (
-                <option key={pc.pcId} value={pc.pcId}>
-                  {labelPcId(pc.pcId)}
+              {SCENARIOS.map((scenario) => (
+                <option key={scenario} value={scenario}>
+                  {scenario}
                 </option>
               ))}
             </select>
-          </section>
 
-          <section className="metrics">
-            <div className="metric">
-              <div className="metric-label">RTT</div>
-              <div className="metric-value">{formatMs(selectedPc?.rttMs)}</div>
-            </div>
-            <div className="metric">
-              <div className="metric-label">Jitter</div>
-              <div className="metric-value">{formatMs(selectedPc?.jitterMs)}</div>
-            </div>
-            <div className="metric">
-              <div className="metric-label">Loss</div>
-              <div className="metric-value">{formatLoss(selectedPc?.lossRate)}</div>
-            </div>
-            <div className="metric">
-              <div className="metric-label">Bitrate</div>
-              <div className="metric-value">{formatBitrate(selectedPc?.bitrateBps)}</div>
-            </div>
-          </section>
+            <label className="exp-label" htmlFor="run-id">
+              run_id (1-3)
+            </label>
+            <input
+              id="run-id"
+              type="number"
+              min={1}
+              max={3}
+              value={form.runId}
+              onChange={(event) =>
+                setForm((prev) => ({ ...prev, runId: Number(event.target.value) || 1 }))
+              }
+            />
 
-          <section className="ice">
-            <div className="ice-row">
-              <span>ICE path</span>
-              <span className="ice-value">{selectedPc?.icePath?.toUpperCase() ?? '—'}</span>
-            </div>
-            <div className="ice-row">
-              <span>Candidate types</span>
-              <span className="ice-value">
-                {formatCandidateType(selectedPc?.localCandidateType)} /{' '}
-                {formatCandidateType(selectedPc?.remoteCandidateType)}
-              </span>
-            </div>
-          </section>
+            <label className="exp-label" htmlFor="platform">
+              platform
+            </label>
+            <input
+              id="platform"
+              type="text"
+              value={form.platform}
+              onChange={(event) => setForm((prev) => ({ ...prev, platform: event.target.value }))}
+            />
 
-          <section className="components">
-            <div className="components-title">CWPI components</div>
-            <div className="components-grid">
-              {cwpiComponents.map((component) => {
-                const contribution =
-                  component.norm === undefined
-                    ? undefined
-                    : component.norm * component.weight;
-                return (
-                  <div className="component" key={component.label}>
-                    <div className="component-label">{component.label}</div>
-                    <div className="component-row">
-                      <span>Raw</span>
-                      <span>{component.raw}</span>
-                    </div>
-                    <div className="component-row">
-                      <span>Norm</span>
-                      <span>{formatNorm(component.norm)}</span>
-                    </div>
-                    <div className="component-row">
-                      <span>Weight</span>
-                      <span>{component.weight.toFixed(2)}</span>
-                    </div>
-                    <div className="component-row">
-                      <span>Contribution</span>
-                      <span>{formatContribution(contribution)}</span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        </main>
+            <label className="exp-label" htmlFor="backend-url">
+              backend_url
+            </label>
+            <input
+              id="backend-url"
+              type="text"
+              value={form.backendUrl}
+              onChange={(event) => setForm((prev) => ({ ...prev, backendUrl: event.target.value }))}
+            />
+          </div>
+
+          <div className="exp-actions">
+            <button className="exp-btn" disabled={isBusy} onClick={() => void applyConfig(form)}>
+              Save config
+            </button>
+            <button className="exp-btn" disabled={isBusy} onClick={handleStart}>
+              Start run
+            </button>
+            <button className="exp-btn" disabled={isBusy || status !== 'running'} onClick={handleStop}>
+              {stopButtonLabel}
+            </button>
+            <button className="exp-btn" disabled={!experimentState?.runDbId} onClick={handleExport}>
+              Export run JSON
+            </button>
+          </div>
+
+          <div className="exp-grid">
+            <div>status</div>
+            <div>{status}</div>
+            <div>run_db_id</div>
+            <div>{experimentState?.runDbId ?? '—'}</div>
+            <div>remaining</div>
+            <div>{formatSeconds(experimentState?.remainingSec)}</div>
+            <div>elapsed</div>
+            <div>{formatSeconds(experimentState?.elapsedSec)}</div>
+            <div>samples sent</div>
+            <div>{experimentState?.sampleCount ?? 0}</div>
+          </div>
+
+          {experimentState?.lastError && <div className="exp-error">{experimentState.lastError}</div>}
+        </>
       )}
     </div>
   );

@@ -6,7 +6,7 @@ import { MetricsModule } from './metrics/metrics.module';
   imports: [
     TypeOrmModule.forRoot({
       type: 'sqlite',
-      database: process.env.DATABASE_PATH || 'data/metrics.sqlite',
+      database: process.env.DATABASE_PATH || 'data/webrtc_metrics.sqlite',
       entities: [__dirname + '/**/*.entity.{ts,js}'],
       synchronize: true
     }),

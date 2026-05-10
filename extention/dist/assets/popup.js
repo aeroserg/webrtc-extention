@@ -7008,8 +7008,24 @@ var m = reactDomExports;
 const POLL_INTERVAL_MS = 1e3;
 const HAS_CHROME_RUNTIME = typeof chrome !== "undefined" && Boolean((_a = chrome.runtime) == null ? void 0 : _a.sendMessage) && Boolean((_b = chrome.tabs) == null ? void 0 : _b.query);
 const MOCK_PC_ID = "pc-mock-1";
+const SCENARIOS = ["S0", "S1", "S2", "S3", "S4", "S5"];
+const DEFAULT_FORM = {
+  scenarioId: "S0",
+  runId: 1,
+  platform: "Google Meet",
+  browser: "Chrome",
+  backendUrl: "http://localhost:3001"
+};
 function formatCwpi(value) {
   return value === void 0 ? "—" : value.toFixed(2);
+}
+function formatSeconds(totalSeconds) {
+  if (typeof totalSeconds !== "number") {
+    return "—";
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 function formatMs(value) {
   return value === void 0 ? "—" : `${Math.round(value)} ms`;
@@ -7091,9 +7107,14 @@ function buildMockState(uxEnabled, tick) {
 function App() {
   var _a2;
   const [tabId, setTabId] = reactExports.useState(null);
+  const [mode, setMode] = reactExports.useState("monitor");
   const [state, setState] = reactExports.useState(null);
   const [selectedPcId, setSelectedPcId] = reactExports.useState(void 0);
   const [uxEnabled, setUxEnabled] = reactExports.useState(false);
+  const [experimentState, setExperimentState] = reactExports.useState(null);
+  const [form, setForm] = reactExports.useState(DEFAULT_FORM);
+  const [isBusy, setIsBusy] = reactExports.useState(false);
+  const [formInitialized, setFormInitialized] = reactExports.useState(false);
   const mockTickRef = reactExports.useRef(0);
   reactExports.useEffect(() => {
     if (!HAS_CHROME_RUNTIME) {
@@ -7123,10 +7144,28 @@ function App() {
         tabId
       };
       try {
-        const response = await chrome.runtime.sendMessage(message);
-        if (mounted) {
-          setState(response);
-          setUxEnabled(response.uxEnabled);
+        const [metricsResponse, expResponse] = await Promise.all([
+          chrome.runtime.sendMessage(message),
+          chrome.runtime.sendMessage({
+            type: "CWPI_EXPERIMENT_GET_STATE",
+            version: MESSAGE_VERSION
+          })
+        ]);
+        if (!mounted) {
+          return;
+        }
+        setState(metricsResponse);
+        setUxEnabled(metricsResponse.uxEnabled);
+        setExperimentState(expResponse);
+        if (!formInitialized) {
+          setForm({
+            scenarioId: expResponse.config.scenarioId,
+            runId: expResponse.config.runId,
+            platform: expResponse.config.platform,
+            browser: expResponse.config.browser,
+            backendUrl: expResponse.config.backendUrl
+          });
+          setFormInitialized(true);
         }
       } catch {
         if (mounted) {
@@ -7140,7 +7179,7 @@ function App() {
       mounted = false;
       window.clearInterval(interval);
     };
-  }, [tabId]);
+  }, [tabId, formInitialized]);
   reactExports.useEffect(() => {
     if (HAS_CHROME_RUNTIME) {
       return;
@@ -7224,110 +7263,277 @@ function App() {
     };
     await chrome.runtime.sendMessage(message);
   };
+  const applyConfig = async (next) => {
+    if (!HAS_CHROME_RUNTIME) {
+      return;
+    }
+    const payload = {
+      scenarioId: next.scenarioId,
+      runId: Math.min(3, Math.max(1, Math.round(next.runId))),
+      platform: next.platform.trim() || "Google Meet",
+      browser: next.browser.trim() || "Chrome",
+      backendUrl: next.backendUrl.trim() || "http://localhost:3001"
+    };
+    const response = await chrome.runtime.sendMessage({
+      type: "CWPI_EXPERIMENT_UPDATE_CONFIG",
+      version: MESSAGE_VERSION,
+      config: payload
+    });
+    if (response.state) {
+      setExperimentState(response.state);
+    }
+    setForm({
+      scenarioId: payload.scenarioId,
+      runId: payload.runId,
+      platform: payload.platform,
+      browser: payload.browser,
+      backendUrl: payload.backendUrl
+    });
+  };
+  const handleStart = async () => {
+    if (!HAS_CHROME_RUNTIME || tabId === null) {
+      return;
+    }
+    setIsBusy(true);
+    try {
+      await applyConfig(form);
+      const result = await chrome.runtime.sendMessage({
+        type: "CWPI_EXPERIMENT_START",
+        version: MESSAGE_VERSION,
+        tabId
+      });
+      if (result.state) {
+        setExperimentState(result.state);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+  const handleStop = async () => {
+    if (!HAS_CHROME_RUNTIME) {
+      return;
+    }
+    setIsBusy(true);
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: "CWPI_EXPERIMENT_STOP",
+        version: MESSAGE_VERSION
+      });
+      if (result.state) {
+        setExperimentState(result.state);
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+  const handleExport = async () => {
+    var _a3;
+    const runDbId = experimentState == null ? void 0 : experimentState.runDbId;
+    if (!runDbId) {
+      return;
+    }
+    const backendUrl = form.backendUrl.trim() || "http://localhost:3001";
+    const url = `${backendUrl.replace(/\/+$/, "")}/runs/${runDbId}/export`;
+    if (HAS_CHROME_RUNTIME && ((_a3 = chrome.tabs) == null ? void 0 : _a3.create)) {
+      await chrome.tabs.create({ url });
+      return;
+    }
+    window.open(url, "_blank");
+  };
   const labelPcId = (pcId) => {
     const suffix = pcId.slice(-6);
     return `PC ${suffix}`;
   };
+  const status = (experimentState == null ? void 0 : experimentState.status) ?? "idle";
+  const stopButtonLabel = status === "running" ? "Stop run" : status === "stopped" ? "Stopped" : "Stop run";
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "app", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("header", { className: "header", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "title", children: "CWPI Monitor" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "subtitle", children: "WebRTC live quality" })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "toggle", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("input", { type: "checkbox", checked: uxEnabled, onChange: handleUxToggle }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "slider" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "toggle-label", children: "Учитывать пользовательский опыт" })
-      ] })
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mode-switch", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          className: mode === "monitor" ? "mode-btn active" : "mode-btn",
+          onClick: () => setMode("monitor"),
+          children: "Monitor"
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        "button",
+        {
+          className: mode === "experiment" ? "mode-btn active" : "mode-btn",
+          onClick: () => setMode("experiment"),
+          children: "Experiment"
+        }
+      )
     ] }),
-    pcs.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "empty", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "empty-title", children: "Нет активных RTCPeerConnection" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "empty-sub", children: "Запусти WebRTC звонок и открой popup снова." })
-    ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("main", { className: "main", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "score-card", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "score", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "score-value", children: formatCwpi(selectedPc == null ? void 0 : selectedPc.cwpiBase) }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: verdictClass(selectedPc == null ? void 0 : selectedPc.verdict), children: (selectedPc == null ? void 0 : selectedPc.verdict) ?? "—" })
+    mode === "monitor" ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("header", { className: "header", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "title", children: "CWPI Monitor" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "subtitle", children: "WebRTC live quality" })
         ] }),
-        uxEnabled && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "experience", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "experience-label", children: "CWPI experience" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "experience-value", children: formatCwpi(selectedPc == null ? void 0 : selectedPc.cwpiExperience) }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "experience-note", children: [
-            "Фризов за окно: ",
-            (selectedPc == null ? void 0 : selectedPc.freezeCount) ?? 0
-          ] })
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "toggle", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { type: "checkbox", checked: uxEnabled, onChange: handleUxToggle }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "slider" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "toggle-label", children: "Учитывать пользовательский опыт" })
         ] })
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "row", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "pc-label", children: "PeerConnection" }),
+      pcs.length === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "empty", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "empty-title", children: "Нет активных RTCPeerConnection" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "empty-sub", children: "Запусти WebRTC звонок и открой popup снова." })
+      ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("main", { className: "main", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "score-card", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "score", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "score-value", children: formatCwpi(selectedPc == null ? void 0 : selectedPc.cwpiBase) }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: verdictClass(selectedPc == null ? void 0 : selectedPc.verdict), children: (selectedPc == null ? void 0 : selectedPc.verdict) ?? "—" })
+          ] }),
+          uxEnabled && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "experience", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "experience-label", children: "CWPI experience" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "experience-value", children: formatCwpi(selectedPc == null ? void 0 : selectedPc.cwpiExperience) }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "experience-note", children: [
+              "Фризов за окно: ",
+              (selectedPc == null ? void 0 : selectedPc.freezeCount) ?? 0
+            ] })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "row", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "pc-label", children: "PeerConnection" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(
+            "select",
+            {
+              className: "pc-select",
+              value: selectedPc == null ? void 0 : selectedPc.pcId,
+              onChange: (event) => setSelectedPcId(event.target.value),
+              children: pcs.map((pc2) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: pc2.pcId, children: labelPcId(pc2.pcId) }, pc2.pcId))
+            }
+          )
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "metrics", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "RTT" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatMs(selectedPc == null ? void 0 : selectedPc.rttMs) })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Jitter" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatMs(selectedPc == null ? void 0 : selectedPc.jitterMs) })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Loss" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatLoss(selectedPc == null ? void 0 : selectedPc.lossRate) })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Bitrate" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatBitrate(selectedPc == null ? void 0 : selectedPc.bitrateBps) })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "ice", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "ice-row", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "ICE path" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "ice-value", children: ((_a2 = selectedPc == null ? void 0 : selectedPc.icePath) == null ? void 0 : _a2.toUpperCase()) ?? "—" })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "ice-row", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Candidate types" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "ice-value", children: [
+              formatCandidateType(selectedPc == null ? void 0 : selectedPc.localCandidateType),
+              " /",
+              " ",
+              formatCandidateType(selectedPc == null ? void 0 : selectedPc.remoteCandidateType)
+            ] })
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "components", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "components-title", children: "CWPI components" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "components-grid", children: cwpiComponents.map((component) => {
+            const contribution = component.norm === void 0 ? void 0 : component.norm * component.weight;
+            return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "component-label", children: component.label }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Raw" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: component.raw })
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Norm" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: formatNorm(component.norm) })
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Weight" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: component.weight.toFixed(2) })
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Contribution" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: formatContribution(contribution) })
+              ] })
+            ] }, component.label);
+          }) })
+        ] })
+      ] })
+    ] }) : /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("header", { className: "header", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "title", children: "CWPI Experiment" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "subtitle", children: "Runs S0-S5 and JSON export" })
+      ] }) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "exp-section", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "exp-label", htmlFor: "scenario", children: "scenario_id" }),
         /* @__PURE__ */ jsxRuntimeExports.jsx(
           "select",
           {
-            className: "pc-select",
-            value: selectedPc == null ? void 0 : selectedPc.pcId,
-            onChange: (event) => setSelectedPcId(event.target.value),
-            children: pcs.map((pc2) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: pc2.pcId, children: labelPcId(pc2.pcId) }, pc2.pcId))
+            id: "scenario",
+            value: form.scenarioId,
+            onChange: (event) => setForm((prev) => ({ ...prev, scenarioId: event.target.value })),
+            children: SCENARIOS.map((scenario) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: scenario, children: scenario }, scenario))
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "exp-label", htmlFor: "run-id", children: "run_id (1-3)" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            id: "run-id",
+            type: "number",
+            min: 1,
+            max: 3,
+            value: form.runId,
+            onChange: (event) => setForm((prev) => ({ ...prev, runId: Number(event.target.value) || 1 }))
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "exp-label", htmlFor: "platform", children: "platform" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            id: "platform",
+            type: "text",
+            value: form.platform,
+            onChange: (event) => setForm((prev) => ({ ...prev, platform: event.target.value }))
+          }
+        ),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("label", { className: "exp-label", htmlFor: "backend-url", children: "backend_url" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(
+          "input",
+          {
+            id: "backend-url",
+            type: "text",
+            value: form.backendUrl,
+            onChange: (event) => setForm((prev) => ({ ...prev, backendUrl: event.target.value }))
           }
         )
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "metrics", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "RTT" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatMs(selectedPc == null ? void 0 : selectedPc.rttMs) })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Jitter" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatMs(selectedPc == null ? void 0 : selectedPc.jitterMs) })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Loss" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatLoss(selectedPc == null ? void 0 : selectedPc.lossRate) })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "metric", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-label", children: "Bitrate" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "metric-value", children: formatBitrate(selectedPc == null ? void 0 : selectedPc.bitrateBps) })
-        ] })
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "exp-actions", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "exp-btn", disabled: isBusy, onClick: () => void applyConfig(form), children: "Save config" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "exp-btn", disabled: isBusy, onClick: handleStart, children: "Start run" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "exp-btn", disabled: isBusy || status !== "running", onClick: handleStop, children: stopButtonLabel }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "exp-btn", disabled: !(experimentState == null ? void 0 : experimentState.runDbId), onClick: handleExport, children: "Export run JSON" })
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "ice", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "ice-row", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "ICE path" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "ice-value", children: ((_a2 = selectedPc == null ? void 0 : selectedPc.icePath) == null ? void 0 : _a2.toUpperCase()) ?? "—" })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "ice-row", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Candidate types" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "ice-value", children: [
-            formatCandidateType(selectedPc == null ? void 0 : selectedPc.localCandidateType),
-            " /",
-            " ",
-            formatCandidateType(selectedPc == null ? void 0 : selectedPc.remoteCandidateType)
-          ] })
-        ] })
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "exp-grid", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "status" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: status }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "run_db_id" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: (experimentState == null ? void 0 : experimentState.runDbId) ?? "—" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "remaining" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: formatSeconds(experimentState == null ? void 0 : experimentState.remainingSec) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "elapsed" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: formatSeconds(experimentState == null ? void 0 : experimentState.elapsedSec) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: "samples sent" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { children: (experimentState == null ? void 0 : experimentState.sampleCount) ?? 0 })
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "components", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "components-title", children: "CWPI components" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "components-grid", children: cwpiComponents.map((component) => {
-          const contribution = component.norm === void 0 ? void 0 : component.norm * component.weight;
-          return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "component-label", children: component.label }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Raw" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: component.raw })
-            ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Norm" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: formatNorm(component.norm) })
-            ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Weight" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: component.weight.toFixed(2) })
-            ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "component-row", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "Contribution" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: formatContribution(contribution) })
-            ] })
-          ] }, component.label);
-        }) })
-      ] })
+      (experimentState == null ? void 0 : experimentState.lastError) && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "exp-error", children: experimentState.lastError })
     ] })
   ] });
 }

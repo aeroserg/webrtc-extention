@@ -16,35 +16,29 @@ function isValidSnapshot(data: unknown): data is WindowSnapshotMessage {
  );
 }
 
-let runtimeSendMessage: ((message: unknown, callback?: () => void) => void) | null = null;
-
-const initRuntimeSender = () => {
+function safeSendMessage(message: unknown): boolean {
   try {
-    if (chrome?.runtime?.id && typeof chrome.runtime.sendMessage === 'function') {
-      runtimeSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime);
+    if (!chrome?.runtime?.id || typeof chrome.runtime.sendMessage !== 'function') {
+      return false;
     }
-  } catch {
-    runtimeSendMessage = null;
-  }
-};
-
-initRuntimeSender();
-
-if (runtimeSendMessage) {
-  try {
-    runtimeSendMessage({
-      type: 'CWPI_ENSURE_INJECTED_FRAME',
-      version: MESSAGE_VERSION
+    chrome.runtime.sendMessage(message, () => {
+      try {
+        void chrome.runtime.lastError;
+      } catch {
+      }
     });
+    return true;
   } catch {
+    return false;
   }
 }
 
-const handleMessage = (event: MessageEvent) => {
-  if (!runtimeSendMessage) {
-    return;
-  }
+void safeSendMessage({
+  type: 'CWPI_ENSURE_INJECTED_FRAME',
+  version: MESSAGE_VERSION
+});
 
+const handleMessage = (event: MessageEvent) => {
   try {
     if (event.source !== window) {
       return;
@@ -54,14 +48,10 @@ const handleMessage = (event: MessageEvent) => {
       return;
     }
 
-    runtimeSendMessage(event.data, () => {
-      try {
-        void chrome.runtime.lastError;
-      } catch {
-      }
-    });
+    if (!safeSendMessage(event.data)) {
+      window.removeEventListener('message', handleMessage);
+    }
   } catch {
-    runtimeSendMessage = null;
     window.removeEventListener('message', handleMessage);
   }
 };

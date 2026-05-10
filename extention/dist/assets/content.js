@@ -6,31 +6,28 @@ function isValidSnapshot(data) {
   const msg = data;
   return msg.cwpi === true && msg.source === "cwpi-injected" && msg.version === MESSAGE_VERSION && msg.type === "CWPI_SNAPSHOT";
 }
-let runtimeSendMessage = null;
-const initRuntimeSender = () => {
+function safeSendMessage(message) {
   var _a;
   try {
-    if (((_a = chrome == null ? void 0 : chrome.runtime) == null ? void 0 : _a.id) && typeof chrome.runtime.sendMessage === "function") {
-      runtimeSendMessage = chrome.runtime.sendMessage.bind(chrome.runtime);
+    if (!((_a = chrome == null ? void 0 : chrome.runtime) == null ? void 0 : _a.id) || typeof chrome.runtime.sendMessage !== "function") {
+      return false;
     }
-  } catch {
-    runtimeSendMessage = null;
-  }
-};
-initRuntimeSender();
-if (runtimeSendMessage) {
-  try {
-    runtimeSendMessage({
-      type: "CWPI_ENSURE_INJECTED_FRAME",
-      version: MESSAGE_VERSION
+    chrome.runtime.sendMessage(message, () => {
+      try {
+        void chrome.runtime.lastError;
+      } catch {
+      }
     });
+    return true;
   } catch {
+    return false;
   }
 }
+void safeSendMessage({
+  type: "CWPI_ENSURE_INJECTED_FRAME",
+  version: MESSAGE_VERSION
+});
 const handleMessage = (event) => {
-  if (!runtimeSendMessage) {
-    return;
-  }
   try {
     if (event.source !== window) {
       return;
@@ -38,14 +35,10 @@ const handleMessage = (event) => {
     if (!isValidSnapshot(event.data)) {
       return;
     }
-    runtimeSendMessage(event.data, () => {
-      try {
-        void chrome.runtime.lastError;
-      } catch {
-      }
-    });
+    if (!safeSendMessage(event.data)) {
+      window.removeEventListener("message", handleMessage);
+    }
   } catch {
-    runtimeSendMessage = null;
     window.removeEventListener("message", handleMessage);
   }
 };
